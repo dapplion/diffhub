@@ -1,0 +1,17 @@
+# Rust
+/backend/target
+**/*.rs.bk
+
+# Node
+node_modules/
+/frontend/dist
+
+# Local data
+*.db
+*.sqlite
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
