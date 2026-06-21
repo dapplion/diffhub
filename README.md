@@ -126,9 +126,13 @@ cd backend && cargo fmt --check && cargo clippy --all-targets -- -D warnings && 
 
 # frontend
 cd frontend && npm run lint && npm run build
+
+# UI end-to-end tests (Playwright, hermetic — mocks the API, no backend/gh needed)
+cd frontend && npx playwright install chromium && npm run test:e2e
 ```
 
-CI runs both on every push and PR (see `.github/workflows/ci.yml`).
+CI runs all three jobs — `backend (rust)`, `frontend (react)`, and `ui (playwright)` —
+on every push and PR (see `.github/workflows/ci.yml`).
 
 ## License
 
