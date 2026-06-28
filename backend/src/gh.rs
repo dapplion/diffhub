@@ -39,15 +39,26 @@ impl GhOutput {
     }
 }
 
-/// Run `gh <args>` with no stdin.
-pub async fn run(args: &[&str]) -> Result<GhOutput> {
-    run_with_stdin(args, None).await
+/// Run `gh <args>` authenticated as `token`, with no stdin.
+pub async fn run(token: &str, args: &[&str]) -> Result<GhOutput> {
+    run_with_stdin(token, args, None).await
 }
 
-/// Run `gh <args>`, optionally piping `stdin_data` to the process stdin.
-pub async fn run_with_stdin(args: &[&str], stdin_data: Option<&[u8]>) -> Result<GhOutput> {
+/// Run `gh <args>` authenticated as `token`, optionally piping `stdin_data` to stdin.
+///
+/// The token is passed via the `GH_TOKEN` env var (never argv), so each request acts
+/// as its own user — there is no ambient `gh auth` login in the multi-user server.
+pub async fn run_with_stdin(
+    token: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+) -> Result<GhOutput> {
     let mut cmd = Command::new("gh");
     cmd.args(args)
+        .env("GH_TOKEN", token)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
         .stdin(if stdin_data.is_some() {
             Stdio::piped()
         } else {
@@ -82,9 +93,15 @@ pub async fn run_with_stdin(args: &[&str], stdin_data: Option<&[u8]>) -> Result<
 }
 
 /// POST/PATCH-style `gh api` call whose JSON body is fed over stdin via `--input -`.
-pub async fn api_with_body(method: &str, path: &str, body: &serde_json::Value) -> Result<GhOutput> {
+pub async fn api_with_body(
+    token: &str,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<GhOutput> {
     let bytes = serde_json::to_vec(body)?;
     run_with_stdin(
+        token,
         &["api", "--method", method, path, "--input", "-"],
         Some(&bytes),
     )
@@ -126,23 +143,30 @@ fn truncate(s: &str, n: usize) -> String {
 
 // ---- startup checks -----------------------------------------------------
 
-/// Verify `gh` is installed and authenticated. Returns the active login on success.
-pub async fn check_auth() -> Result<String> {
-    let v = run(&["--version"]).await?;
-    if !v.ok() {
-        bail!("`gh` is not working: {}", v.stderr.trim());
-    }
-    let status = run(&["auth", "status"]).await?;
-    if !status.ok() {
+/// Verify the `gh` binary is present (no ambient auth needed in the multi-user server).
+pub async fn check_installed() -> Result<()> {
+    let mut cmd = Command::new("gh");
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .await
+        .context("failed to spawn `gh` (is it installed?)")?;
+    if !out.status.success() {
         bail!(
-            "not authenticated — run `gh auth login`:\n{}",
-            status.stderr.trim()
+            "`gh` is not working: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    // `gh api user --jq .login` is the cleanest way to learn who we are.
-    let me = run(&["api", "user", "--jq", ".login"]).await?;
+    Ok(())
+}
+
+/// Resolve the GitHub login for a token (used right after the OAuth exchange).
+pub async fn login_for_token(token: &str) -> Result<String> {
+    let me = run(token, &["api", "user", "--jq", ".login"]).await?;
     if !me.ok() {
-        bail!("could not resolve current user: {}", me.stderr.trim());
+        bail!("could not resolve user from token: {}", me.stderr.trim());
     }
     Ok(me.stdout.trim().to_string())
 }

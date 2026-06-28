@@ -47,12 +47,18 @@ export class ApiError extends Error {
 
 export interface Health {
   ok: boolean
-  login: string
-  default_repo: string | null
+  oauth_configured: boolean
+}
+
+export interface Me {
+  authenticated: boolean
+  login?: string
 }
 
 export const api = {
   health: () => req<Health>(`/api/health`),
+  me: () => req<Me>(`/api/auth/me`),
+  logout: () => req<{ ok: boolean }>(`/api/auth/logout`, { method: 'POST' }),
   repo: () => req<{ owner: string; name: string; default_branch: string }>(`/api/repo${q()}`),
   listPrs: () => req<PrSummary[]>(`/api/prs${q()}`),
   getPr: (n: number) => req<PrDetail>(`/api/prs/${n}${q()}`),

@@ -1,4 +1,5 @@
-//! axum handlers. Each maps an HTTP route to one or more `gh` invocations.
+//! axum handlers. Each maps an HTTP route to one or more `gh` invocations, run with
+//! the requesting user's OAuth token.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,21 +10,26 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::auth::{AuthUser, DevUser, OauthConfig, Sessions};
 use crate::diff;
 use crate::gh;
 use crate::hunk_key::{self, HunkKeys};
 use crate::models::{
-    CreateReviewRequest, ReplyRequest, RepoInfo, ResolveRequest, ReviewEvent, SubmitReviewRequest,
+    CreateReviewRequest, ReplyRequest, ResolveRequest, ReviewEvent, SubmitReviewRequest,
     ViewedRequest,
 };
 use crate::store::Store;
 
 /// Shared application state.
 pub struct AppState {
-    /// Default repo resolved at startup (from the launch cwd). `?repo=` overrides per request.
-    pub default_repo: Option<RepoInfo>,
-    pub login: String,
     pub store: Store,
+    pub sessions: Sessions,
+    pub oauth: Option<OauthConfig>,
+    pub http: reqwest::Client,
+    /// Whether session cookies should carry the `Secure` flag (true in prod / HTTPS).
+    pub cookie_secure: bool,
+    /// Local-dev auth bypass (from `DEV_TOKEN`); `None` in production.
+    pub dev: Option<DevUser>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -63,101 +69,79 @@ impl IntoResponse for AppError {
 
 type ApiResult = Result<Json<Value>, AppError>;
 
-/// Resolve the `owner/repo` slug for this request: `?repo=` wins, else the default.
-fn resolve_repo(params: &HashMap<String, String>, state: &AppState) -> Result<String, AppError> {
-    if let Some(repo) = params.get("repo") {
-        gh::validate_repo(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
-        return Ok(repo.clone());
-    }
-    state
-        .default_repo
-        .as_ref()
-        .map(|r| r.slug())
-        .ok_or_else(|| {
-            AppError::bad_request("no repo: pass ?repo=owner/name (server has no default)")
-        })
+/// Resolve the `owner/repo` slug from `?repo=`. Required (no per-user default repo).
+fn resolve_repo(params: &HashMap<String, String>) -> Result<String, AppError> {
+    let repo = params
+        .get("repo")
+        .ok_or_else(|| AppError::bad_request("missing ?repo=owner/name"))?;
+    gh::validate_repo(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+    Ok(repo.clone())
 }
 
 // ---- handlers -----------------------------------------------------------
 
-/// `GET /api/health` — gh + auth sanity.
+/// `GET /api/health` — liveness + whether OAuth is configured (public, no auth).
 pub async fn health(State(state): State<SharedState>) -> ApiResult {
     Ok(Json(json!({
         "ok": true,
-        "login": state.login,
-        "default_repo": state.default_repo.as_ref().map(|r| r.slug()),
+        "oauth_configured": state.oauth.is_some(),
     })))
 }
 
-/// `GET /api/repo` — the resolved repo context.
-pub async fn repo(
-    State(state): State<SharedState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> ApiResult {
-    if params.contains_key("repo") {
-        let slug = resolve_repo(&params, &state)?;
-        let out = gh::run(&[
+/// `GET /api/repo` — resolve a repo's owner/name/default branch.
+pub async fn repo(user: AuthUser, Query(params): Query<HashMap<String, String>>) -> ApiResult {
+    let slug = resolve_repo(&params)?;
+    let out = gh::run(
+        &user.token,
+        &[
             "repo",
             "view",
             &slug,
             "--json",
             "owner,name,defaultBranchRef",
-        ])
-        .await?;
-        return Ok(Json(out.json()?));
-    }
-    match &state.default_repo {
-        Some(r) => Ok(Json(json!({
-            "owner": r.owner, "name": r.name, "default_branch": r.default_branch,
-        }))),
-        None => Err(AppError::bad_request(
-            "no default repo; pass ?repo=owner/name",
-        )),
-    }
+        ],
+    )
+    .await?;
+    Ok(Json(gh_json(out)?))
 }
 
 /// `GET /api/prs` — open PRs for the repo.
-pub async fn list_prs(
-    State(state): State<SharedState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
-    let out = gh::run(&[
-        "pr",
-        "list",
-        "--repo",
-        &slug,
-        "--state",
-        "open",
-        "--limit",
-        "100",
-        "--json",
-        "number,title,author,headRefName,baseRefName,updatedAt,isDraft,reviewDecision,mergeable",
-    ])
+pub async fn list_prs(user: AuthUser, Query(params): Query<HashMap<String, String>>) -> ApiResult {
+    let slug = resolve_repo(&params)?;
+    let out = gh::run(
+        &user.token,
+        &[
+            "pr", "list", "--repo", &slug, "--state", "open", "--limit", "100", "--json",
+            "number,title,author,headRefName,baseRefName,updatedAt,isDraft,reviewDecision,mergeable",
+        ],
+    )
     .await?;
-    Ok(Json(out.json()?))
+    Ok(Json(gh_json(out)?))
 }
 
 /// `GET /api/prs/:n` — PR metadata. Captures `headRefOid` for stale detection.
 pub async fn get_pr(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let num = n.to_string();
-    let out = gh::run(&[
-        "pr",
-        "view",
-        &num,
-        "--repo",
-        &slug,
-        "--json",
-        "number,title,body,author,state,headRefName,headRefOid,baseRefName,baseRefOid,\
-         additions,deletions,changedFiles,reviewDecision,url,updatedAt",
-    ])
+    let out = gh::run(
+        &user.token,
+        &[
+            "pr",
+            "view",
+            &num,
+            "--repo",
+            &slug,
+            "--json",
+            "number,title,body,author,state,headRefName,headRefOid,baseRefName,baseRefOid,\
+             additions,deletions,changedFiles,reviewDecision,url,updatedAt",
+        ],
+    )
     .await?;
-    Ok(Json(out.json()?))
+    Ok(Json(gh_json(out)?))
 }
 
 /// Split an `owner/repo` slug. Caller guarantees it passed `validate_repo`.
@@ -166,9 +150,13 @@ fn split_slug(slug: &str) -> (&str, &str) {
 }
 
 /// Fetch the current head SHA of a PR (for stale detection).
-async fn head_oid(slug: &str, n: u64) -> Result<String, AppError> {
+async fn head_oid(token: &str, slug: &str, n: u64) -> Result<String, AppError> {
     let num = n.to_string();
-    let out = gh::run(&["pr", "view", &num, "--repo", slug, "--json", "headRefOid"]).await?;
+    let out = gh::run(
+        token,
+        &["pr", "view", &num, "--repo", slug, "--json", "headRefOid"],
+    )
+    .await?;
     let v = out.json()?;
     v.get("headRefOid")
         .and_then(|s| s.as_str())
@@ -207,25 +195,26 @@ fn gh_json(out: gh::GhOutput) -> Result<Value, AppError> {
         .map_err(|e| AppError::internal(format!("bad JSON from gh: {e}")))
 }
 
-/// `GET /api/prs/:n/diff` — parsed hunk model + content keys + local viewed-state.
+/// `GET /api/prs/:n/diff` — parsed hunk model + content keys + per-user viewed-state.
 pub async fn get_diff(
     State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let path = format!("repos/{slug}/pulls/{n}/files?per_page=100");
-    let out = gh::run(&["api", "--paginate", &path]).await?;
+    let out = gh::run(&user.token, &["api", "--paginate", &path]).await?;
     let files_json = gh_json(out)?;
     let files = diff::parse_files(&files_json)?;
-    let head_sha = head_oid(&slug, n).await.unwrap_or_default();
+    let head_sha = head_oid(&user.token, &slug, n).await.unwrap_or_default();
 
     let mut files_out = Vec::with_capacity(files.len());
     for f in &files {
         let keys = hunk_key::compute_file_keys(&f.path, &f.hunks);
         let mut hunks_out = Vec::with_capacity(f.hunks.len());
         for (h, k) in f.hunks.iter().zip(keys.iter()) {
-            let view_state = state.store.resolve(n, &f.path, k)?;
+            let view_state = state.store.resolve(&user.login, n, &f.path, k)?;
             let mut hv = serde_json::to_value(h).map_err(|e| AppError::internal(e.to_string()))?;
             let obj = hv.as_object_mut().unwrap();
             obj.insert("keys".into(), serde_json::to_value(k).unwrap());
@@ -247,15 +236,15 @@ pub async fn get_diff(
 
 /// `GET /api/prs/:n/comments` — inline review comments merged with thread resolved state.
 pub async fn get_comments(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let (owner, repo) = split_slug(&slug);
 
     let comments_path = format!("repos/{slug}/pulls/{n}/comments?per_page=100");
-    let comments = gh_json(gh::run(&["api", "--paginate", &comments_path]).await?)?;
+    let comments = gh_json(gh::run(&user.token, &["api", "--paginate", &comments_path]).await?)?;
 
     // Thread structure + resolved/outdated state is GraphQL-only.
     let query = r#"query($owner:String!,$repo:String!,$num:Int!){
@@ -271,18 +260,21 @@ pub async fn get_comments(
     let num_arg = format!("num={n}");
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
-    let threads_raw = gh::run(&[
-        "api",
-        "graphql",
-        "-f",
-        &format!("query={query}"),
-        "-f",
-        &owner_arg,
-        "-f",
-        &repo_arg,
-        "-F",
-        &num_arg,
-    ])
+    let threads_raw = gh::run(
+        &user.token,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &owner_arg,
+            "-f",
+            &repo_arg,
+            "-F",
+            &num_arg,
+        ],
+    )
     .await?;
 
     // Map first-comment databaseId -> {threadId, isResolved, isOutdated}.
@@ -330,14 +322,14 @@ pub async fn get_comments(
 
 /// `GET /api/prs/:n/reviews` — submitted review summaries / verdicts.
 pub async fn get_reviews(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let path = format!("repos/{slug}/pulls/{n}/reviews?per_page=100");
     Ok(Json(gh_json(
-        gh::run(&["api", "--paginate", &path]).await?,
+        gh::run(&user.token, &["api", "--paginate", &path]).await?,
     )?))
 }
 
@@ -354,16 +346,16 @@ fn event_str(e: ReviewEvent) -> Option<&'static str> {
 /// `POST /api/prs/:n/review` — create a review with inline comments + verdict.
 /// Rejects with 409 if HEAD moved since the front end loaded the diff.
 pub async fn create_review(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<CreateReviewRequest>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     gh::validate_sha(&req.head_sha).map_err(|e| AppError::bad_request(e.to_string()))?;
 
     // Stale-diff guard.
-    let current = head_oid(&slug, n).await?;
+    let current = head_oid(&user.token, &slug, n).await?;
     if current != req.head_sha {
         return Err(AppError::new(
             StatusCode::CONFLICT,
@@ -387,39 +379,39 @@ pub async fn create_review(
     }
 
     let path = format!("repos/{slug}/pulls/{n}/reviews");
-    let out = gh::api_with_body("POST", &path, &payload).await?;
+    let out = gh::api_with_body(&user.token, "POST", &path, &payload).await?;
     Ok(Json(gh_json(out)?))
 }
 
 /// `POST /api/prs/:n/review/:rid/submit` — submit an existing pending review.
 pub async fn submit_review(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path((n, rid)): Path<(u64, u64)>,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<SubmitReviewRequest>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let event = event_str(req.event).unwrap_or("COMMENT");
     let payload = json!({ "event": event, "body": req.body });
     let path = format!("repos/{slug}/pulls/{n}/reviews/{rid}/events");
     Ok(Json(gh_json(
-        gh::api_with_body("POST", &path, &payload).await?,
+        gh::api_with_body(&user.token, "POST", &path, &payload).await?,
     )?))
 }
 
 /// `GET /api/prs/:n/pending` — the caller's existing pending review, if any.
 pub async fn get_pending(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let path = format!("repos/{slug}/pulls/{n}/reviews?per_page=100");
-    let reviews = gh_json(gh::run(&["api", "--paginate", &path]).await?)?;
+    let reviews = gh_json(gh::run(&user.token, &["api", "--paginate", &path]).await?)?;
     let pending = reviews.as_array().and_then(|arr| {
         arr.iter().find(|r| {
             r.get("state").and_then(|s| s.as_str()) == Some("PENDING")
-                && r.pointer("/user/login").and_then(|s| s.as_str()) == Some(state.login.as_str())
+                && r.pointer("/user/login").and_then(|s| s.as_str()) == Some(user.login.as_str())
         })
     });
     Ok(Json(json!({ "pending": pending })))
@@ -427,22 +419,22 @@ pub async fn get_pending(
 
 /// `POST /api/prs/:n/comments/:cid/reply` — reply within an existing thread.
 pub async fn reply_comment(
-    State(state): State<SharedState>,
+    user: AuthUser,
     Path((n, cid)): Path<(u64, u64)>,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<ReplyRequest>,
 ) -> ApiResult {
-    let slug = resolve_repo(&params, &state)?;
+    let slug = resolve_repo(&params)?;
     let payload = json!({ "body": req.body, "in_reply_to": cid });
     let path = format!("repos/{slug}/pulls/{n}/comments");
     Ok(Json(gh_json(
-        gh::api_with_body("POST", &path, &payload).await?,
+        gh::api_with_body(&user.token, "POST", &path, &payload).await?,
     )?))
 }
 
 /// `PATCH /api/threads/:tid/resolve` — resolve or unresolve a review thread (GraphQL).
 pub async fn resolve_thread(
-    State(_state): State<SharedState>,
+    user: AuthUser,
     Path(tid): Path<String>,
     Json(req): Json<ResolveRequest>,
 ) -> ApiResult {
@@ -452,21 +444,25 @@ pub async fn resolve_thread(
         "mutation($tid:ID!){ unresolveReviewThread(input:{threadId:$tid}){ thread{ id isResolved } } }"
     };
     let tid_arg = format!("tid={tid}");
-    let out = gh::run(&[
-        "api",
-        "graphql",
-        "-f",
-        &format!("query={mutation}"),
-        "-f",
-        &tid_arg,
-    ])
+    let out = gh::run(
+        &user.token,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={mutation}"),
+            "-f",
+            &tid_arg,
+        ],
+    )
     .await?;
     Ok(Json(gh_json(out)?))
 }
 
-/// `POST /api/prs/:n/viewed` — toggle a hunk's local viewed state (no GitHub call).
+/// `POST /api/prs/:n/viewed` — toggle a hunk's per-user viewed state (no GitHub call).
 pub async fn set_viewed(
     State(state): State<SharedState>,
+    user: AuthUser,
     Path(n): Path<u64>,
     Json(req): Json<ViewedRequest>,
 ) -> ApiResult {
@@ -475,8 +471,13 @@ pub async fn set_viewed(
         context_hash: req.context_hash,
         ambiguous_content: false,
     };
-    state
-        .store
-        .set_viewed(n, &req.file_path, &keys, req.viewed, &req.head_sha)?;
+    state.store.set_viewed(
+        &user.login,
+        n,
+        &req.file_path,
+        &keys,
+        req.viewed,
+        &req.head_sha,
+    )?;
     Ok(Json(json!({ "ok": true })))
 }

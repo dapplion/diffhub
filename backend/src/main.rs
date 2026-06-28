@@ -1,3 +1,4 @@
+mod auth;
 mod diff;
 mod gh;
 mod hunk_key;
@@ -9,9 +10,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{get, patch, post};
-use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 
-use models::RepoInfo;
+use auth::{OauthConfig, Sessions};
 use routes::{AppState, SharedState};
 use store::Store;
 
@@ -21,33 +22,66 @@ async fn main() -> anyhow::Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
 
-    // Fail fast if gh is missing / unauthenticated.
-    let login = gh::check_auth().await?;
-    tracing::info!("authenticated as {login}");
+    // Multi-user server: no ambient gh login, just require the binary to exist.
+    gh::check_installed().await?;
 
-    let default_repo = resolve_default_repo().await;
-    if let Some(r) = &default_repo {
-        tracing::info!("default repo: {} (branch {})", r.slug(), r.default_branch);
-    } else {
-        tracing::info!("no default repo resolved; clients must pass ?repo=owner/name");
+    let oauth = OauthConfig::from_env();
+    match &oauth {
+        Some(c) => tracing::info!("OAuth configured (public_url {})", c.public_url),
+        None => tracing::warn!(
+            "OAuth NOT configured — set OAUTH_CLIENT_ID/OAUTH_CLIENT_SECRET; /api/auth/login will 500"
+        ),
     }
+    // Secure cookies whenever we're served over HTTPS (override with COOKIE_SECURE).
+    let cookie_secure = std::env::var("COOKIE_SECURE")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|| {
+            oauth
+                .as_ref()
+                .map(|c| c.public_url.starts_with("https://"))
+                .unwrap_or(false)
+        });
 
-    // Viewed-state DB. Per machine policy, large/persistent data lives on /mnt/ssd.
-    let db_path =
-        std::env::var("DIFFHUB_DB").unwrap_or_else(|_| "/mnt/ssd/diffhub/viewed.db".to_string());
+    // Viewed-state DB (per-user). Persisted to a path that should live on a volume.
+    let db_path = std::env::var("DIFFHUB_DB").unwrap_or_else(|_| "/data/viewed.db".to_string());
     if let Some(parent) = std::path::Path::new(&db_path).parent() {
         std::fs::create_dir_all(parent).ok();
     }
     let store = Store::open(std::path::Path::new(&db_path))?;
     tracing::info!("viewed-state db: {db_path}");
 
+    // Local-dev auth bypass: DEV_TOKEN lets you run without an OAuth app. Never in prod.
+    let dev = match std::env::var("DEV_TOKEN") {
+        Ok(tok) if !tok.is_empty() => {
+            let login = gh::login_for_token(&tok)
+                .await
+                .unwrap_or_else(|_| "dev".to_string());
+            tracing::warn!("DEV_TOKEN set — auth bypass ENABLED as {login} (do NOT use in prod)");
+            Some(auth::DevUser { login, token: tok })
+        }
+        _ => None,
+    };
+
     let state: SharedState = Arc::new(AppState {
-        default_repo,
-        login,
         store,
+        sessions: Sessions::new(),
+        oauth,
+        http: reqwest::Client::builder()
+            .user_agent("diffhub")
+            .build()
+            .expect("reqwest client"),
+        cookie_secure,
+        dev,
     });
 
-    let app = Router::new()
+    let mut app = Router::new()
+        // auth
+        .route("/api/auth/login", get(auth::login))
+        .route("/api/auth/callback", get(auth::callback))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/me", get(auth::me))
+        // app
         .route("/api/health", get(routes::health))
         .route("/api/repo", get(routes::repo))
         .route("/api/prs", get(routes::list_prs))
@@ -66,54 +100,25 @@ async fn main() -> anyhow::Result<()> {
             post(routes::reply_comment),
         )
         .route("/api/prs/{n}/viewed", post(routes::set_viewed))
-        .route("/api/threads/{tid}/resolve", patch(routes::resolve_thread))
-        .layer(CorsLayer::permissive()) // local dev: Vite on a different port
-        .with_state(state);
+        .route("/api/threads/{tid}/resolve", patch(routes::resolve_thread));
+
+    // Serve the built SPA when STATIC_DIR is set (single-container deployment).
+    // Unknown non-API paths fall back to index.html so client-side routing works.
+    if let Ok(dir) = std::env::var("STATIC_DIR") {
+        let index = std::path::Path::new(&dir).join("index.html");
+        app = app.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index)));
+        tracing::info!("serving SPA from {dir}");
+    }
+
+    let app = app.with_state(state);
 
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8787);
-    let addr = format!("127.0.0.1:{port}");
+    let addr = std::env::var("BIND").unwrap_or_else(|_| format!("127.0.0.1:{port}"));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-/// Resolve the default repo from `PR_REVIEWER_REPO` (slug) or the launch-cwd's git remote.
-async fn resolve_default_repo() -> Option<RepoInfo> {
-    if let Ok(slug) = std::env::var("PR_REVIEWER_REPO")
-        && gh::validate_repo(&slug).is_ok()
-        && let Ok(out) = gh::run(&[
-            "repo",
-            "view",
-            &slug,
-            "--json",
-            "owner,name,defaultBranchRef",
-        ])
-        .await
-        && let Ok(v) = out.json()
-    {
-        return repo_info_from_json(&v);
-    }
-    // Fall back to the git remote of the current working directory.
-    let out = gh::run(&["repo", "view", "--json", "owner,name,defaultBranchRef"])
-        .await
-        .ok()?;
-    let v = out.json().ok()?;
-    repo_info_from_json(&v)
-}
-
-fn repo_info_from_json(v: &serde_json::Value) -> Option<RepoInfo> {
-    Some(RepoInfo {
-        owner: v.get("owner")?.get("login")?.as_str()?.to_string(),
-        name: v.get("name")?.as_str()?.to_string(),
-        default_branch: v
-            .get("defaultBranchRef")
-            .and_then(|d| d.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("main")
-            .to_string(),
-    })
 }

@@ -38,54 +38,83 @@ changed pop back open.
 - Split & unified diff views, syntax highlighting, rename/binary awareness.
 - **Stale-diff protection**: if the PR moves between load and submit, you get a clear
   409 and a re-fetch instead of comments landing on the wrong lines.
-- Runs entirely on your machine, using your existing `gh auth` — no tokens stored.
+- **Multi-user**: each visitor signs in with their own GitHub via OAuth; the server
+  runs `gh` with that user's token, and viewed-state is tracked per user. Tokens live
+  only in server memory (never on disk, never sent to the browser).
 
 ## Architecture
 
 ```
-React + Vite (react-diff-view)  ──/api──►  axum backend  ──argv──►  gh CLI ──► GitHub
-   per-hunk Viewed UI                       diff parser + hunk keys
-                                            SQLite (viewed-state)
+React + Vite (react-diff-view)  ──/api──►  axum backend  ──GH_TOKEN──► gh CLI ──► GitHub
+   per-hunk Viewed UI                       OAuth + sessions
+                                            diff parser + hunk keys
+                                            SQLite (per-user viewed-state)
 ```
 
-- **backend/** — Rust ([axum](https://github.com/tokio-rs/axum)) HTTP server that shells
-  out to `gh` (never a shell; all free text goes over stdin as JSON), parses unified
-  diffs into hunks/lines, computes content-addressed hunk keys, and stores viewed-state
-  in SQLite.
+- **backend/** — Rust ([axum](https://github.com/tokio-rs/axum)) server. Handles the
+  GitHub OAuth web flow, keeps opaque in-memory sessions, and runs `gh` per request with
+  the user's token (never a shell; free text over stdin as JSON). Parses unified diffs,
+  computes content-addressed hunk keys, stores per-user viewed-state in SQLite, and
+  serves the built SPA.
 - **frontend/** — React + TypeScript SPA built on
   [react-diff-view](https://github.com/otakustay/react-diff-view), with a per-hunk
-  header bar that carries the Viewed checkbox.
+  header bar that carries the Viewed checkbox, and a "Sign in with GitHub" gate.
 
-## Quickstart
+## Quickstart (local dev)
 
-Prerequisites: [`gh`](https://cli.github.com/) (authenticated — run `gh auth login`),
-a recent Rust toolchain, and Node 20+.
+Prerequisites: [`gh`](https://cli.github.com/) (authenticated — `gh auth login`), a
+current Rust toolchain, and Node 20+.
+
+Local dev uses a token bypass instead of standing up an OAuth app — `DEV_TOKEN` makes
+the backend act as that single token's user:
 
 ```bash
-# 1. backend (defaults to http://127.0.0.1:8787)
+# 1. backend
 cd backend
-cargo run
-# optionally point it at a repo and choose where viewed-state lives:
-#   PR_REVIEWER_REPO=owner/name DIFFHUB_DB=./viewed.db cargo run
+DEV_TOKEN=$(gh auth token) DIFFHUB_DB=./viewed.db cargo run
 
-# 2. frontend (in another terminal; proxies /api to the backend)
+# 2. frontend (another terminal; proxies /api to the backend)
 cd frontend
 npm install
 npm run dev
 # open http://localhost:5173, type owner/name, pick a PR
 ```
 
-If you launch the backend from inside a git repo with a GitHub remote, it auto-detects
-the repo. Otherwise type `owner/name` in the top bar (or set `PR_REVIEWER_REPO`).
+> `DEV_TOKEN` is a dev-only auth bypass — never set it in production.
 
 ### Configuration
 
-| Env var             | Default                      | Meaning                                  |
-| ------------------- | ---------------------------- | ---------------------------------------- |
-| `PORT`              | `8787`                       | Backend listen port                      |
-| `DIFFHUB_DB`        | `/mnt/ssd/diffhub/viewed.db` | SQLite path for viewed-state             |
-| `PR_REVIEWER_REPO`  | _(git remote of cwd)_        | Default `owner/name`                     |
-| `DIFFHUB_BACKEND`   | `http://127.0.0.1:8787`      | Backend URL the Vite dev proxy points at |
+| Env var                | Default            | Meaning                                            |
+| ---------------------- | ------------------ | -------------------------------------------------- |
+| `PORT`                 | `8787`             | Listen port (used when `BIND` is unset)            |
+| `BIND`                 | `127.0.0.1:$PORT`  | Full listen address (set `0.0.0.0:8787` in Docker) |
+| `DIFFHUB_DB`           | `/data/viewed.db`  | SQLite path for per-user viewed-state              |
+| `STATIC_DIR`           | _(unset)_          | If set, serve the built SPA from this dir          |
+| `OAUTH_CLIENT_ID`      | _(unset)_          | GitHub OAuth App client id                         |
+| `OAUTH_CLIENT_SECRET`  | _(unset)_          | GitHub OAuth App client secret                     |
+| `PUBLIC_URL`           | `http://localhost:8787` | Public origin; builds the OAuth redirect URI  |
+| `COOKIE_SECURE`        | _(https → true)_   | Force the `Secure` flag on session cookies         |
+| `DEV_TOKEN`            | _(unset)_          | Dev-only single-user auth bypass                   |
+| `DIFFHUB_BACKEND`      | `http://127.0.0.1:8787` | Backend URL the Vite dev proxy points at      |
+
+## Deploy (public, multi-user)
+
+diffhub ships as a single container (the axum binary serves the SPA + API, with `gh`
+installed inside) fronted by Caddy for automatic TLS. The app container is not published
+to the host — only Caddy is — so everything is isolated in the compose network.
+
+1. **Register a GitHub OAuth App** (github.com/settings/developers → New OAuth App).
+   Set the **Authorization callback URL** to `https://<your-domain>/api/auth/callback`.
+2. Point your domain's DNS at the host, then:
+
+   ```bash
+   cp .env.example .env      # fill in OAUTH_CLIENT_ID/SECRET, DOMAIN, PUBLIC_URL
+   docker compose up -d --build
+   ```
+
+Caddy obtains a Let's Encrypt cert for `DOMAIN` and proxies to the app. Per-user
+viewed-state persists in the `diffhub-data` volume. To run behind a Cloudflare Tunnel
+instead of Caddy, drop the `caddy` service and point `cloudflared` at `diffhub:8787`.
 
 ## How hunk identity works
 
@@ -103,11 +132,16 @@ change is dangerous.
 
 ## API
 
-The backend speaks JSON under `/api`. All routes accept an optional `?repo=owner/name`.
+The backend speaks JSON under `/api`. The `/api/prs*` and `/api/threads*` routes require
+a session (401 otherwise) and take `?repo=owner/name`.
 
 | Route                                    | What it does                                       |
 | ---------------------------------------- | -------------------------------------------------- |
-| `GET  /api/health`                       | gh + auth check, current login                     |
+| `GET  /api/health`                       | liveness + whether OAuth is configured (public)    |
+| `GET  /api/auth/login`                   | redirect to GitHub authorize (starts OAuth)        |
+| `GET  /api/auth/callback`                | OAuth callback → opens a session                   |
+| `GET  /api/auth/me`                      | current login, or `{authenticated:false}`          |
+| `POST /api/auth/logout`                  | end the session                                    |
 | `GET  /api/prs`                          | open PRs                                           |
 | `GET  /api/prs/:n`                       | PR metadata (incl. `headRefOid`)                   |
 | `GET  /api/prs/:n/diff`                  | parsed hunk model + content keys + viewed-state    |

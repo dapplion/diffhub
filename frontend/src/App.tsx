@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
-import { api, ApiError, getRepo, setRepo, type Health } from './api'
+import { api, ApiError, getRepo, setRepo, type Me } from './api'
 import type {
   DiffResponse,
   DraftComment,
@@ -23,7 +23,8 @@ interface Compose {
 }
 
 export default function App() {
-  const [health, setHealth] = useState<Health | null>(null)
+  const [auth, setAuth] = useState<Me | null>(null) // null = still loading
+  const [oauthConfigured, setOauthConfigured] = useState(true)
   const [repoInput, setRepoInput] = useState('')
   const [prs, setPrs] = useState<PrSummary[]>([])
   const [selected, setSelected] = useState<number | null>(null)
@@ -37,8 +38,14 @@ export default function App() {
   const [submitting, setSubmitting] = useState(false)
   const [loading, setLoading] = useState(false)
 
-  const fail = (e: unknown) =>
+  const fail = (e: unknown) => {
+    // A 401 anywhere means the session lapsed — drop back to the sign-in screen.
+    if (e instanceof ApiError && e.status === 401) {
+      setAuth({ authenticated: false })
+      return
+    }
     setError(e instanceof ApiError ? `${e.status}: ${e.message}` : String(e))
+  }
 
   const loadPrs = useCallback(async () => {
     setError(null)
@@ -49,20 +56,27 @@ export default function App() {
     }
   }, [])
 
-  // On mount: check health, then auto-load PRs only if the backend already knows a
-  // default repo. Otherwise the user types one and clicks Load (calls loadPrs directly).
+  // On mount: learn who's signed in, and whether OAuth is even configured server-side.
   useEffect(() => {
+    api.me().then(setAuth).catch(() => setAuth({ authenticated: false }))
     api
       .health()
-      .then((h) => {
-        setHealth(h)
-        if (h.default_repo) {
-          setRepoInput(h.default_repo)
-          loadPrs()
-        }
-      })
-      .catch(fail)
-  }, [loadPrs])
+      .then((h) => setOauthConfigured(h.oauth_configured))
+      .catch(() => {})
+  }, [])
+
+  const logout = async () => {
+    try {
+      await api.logout()
+    } catch {
+      /* ignore */
+    }
+    setAuth({ authenticated: false })
+    setSelected(null)
+    setDetail(null)
+    setDiff(null)
+    setPrs([])
+  }
 
   const loadComments = useCallback(async (n: number) => {
     const c = await api.getComments(n)
@@ -207,6 +221,37 @@ export default function App() {
     loadPrs()
   }
 
+  // ---- auth gate ----
+  if (auth === null) {
+    return (
+      <div className="app">
+        <div className="loading">Loading…</div>
+      </div>
+    )
+  }
+  if (!auth.authenticated) {
+    return (
+      <div className="login-screen">
+        <div className="login-card">
+          <div className="brand big">
+            diff<span>hub</span>
+          </div>
+          <p className="tagline">Review pull requests with a per-hunk “Viewed” checkbox.</p>
+          {oauthConfigured ? (
+            <a className="gh-signin" href="/api/auth/login">
+              Sign in with GitHub
+            </a>
+          ) : (
+            <p className="login-warn">
+              OAuth isn’t configured on the server yet (set <code>OAUTH_CLIENT_ID</code> /{' '}
+              <code>OAUTH_CLIENT_SECRET</code>).
+            </p>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -224,7 +269,10 @@ export default function App() {
           {getRepo() && <span className="active-repo">{getRepo()}</span>}
         </div>
         <span className="spacer" />
-        {health && <span className="login">@{health.login}</span>}
+        {auth.login && <span className="login">@{auth.login}</span>}
+        <button className="secondary" onClick={logout}>
+          Sign out
+        </button>
       </header>
 
       {error && (

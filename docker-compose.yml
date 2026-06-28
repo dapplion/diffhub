@@ -1,0 +1,39 @@
+# Public multi-user deployment: diffhub behind Caddy (auto-TLS via Let's Encrypt).
+# The app container is NOT published to the host — only Caddy is — so the env is
+# isolated inside the compose network.
+services:
+  diffhub:
+    build: .
+    environment:
+      OAUTH_CLIENT_ID: ${OAUTH_CLIENT_ID}
+      OAUTH_CLIENT_SECRET: ${OAUTH_CLIENT_SECRET}
+      PUBLIC_URL: ${PUBLIC_URL}
+      COOKIE_SECURE: "1"
+      BIND: "0.0.0.0:8787"
+      STATIC_DIR: /app/static
+      DIFFHUB_DB: /data/viewed.db
+    volumes:
+      - diffhub-data:/data
+    restart: unless-stopped
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2
+    depends_on:
+      - diffhub
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  diffhub-data:
+  caddy-data:
+  caddy-config:

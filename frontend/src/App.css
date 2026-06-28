@@ -421,3 +421,52 @@
 .diff-gutter-col {
   width: 50px;
 }
+
+/* ---- login screen ---- */
+.login-screen {
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(1200px 600px at 50% -10%, #1b2330, var(--bg));
+}
+.login-card {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 40px 48px;
+  text-align: center;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+}
+.brand.big {
+  font-size: 34px;
+  font-weight: 800;
+  margin-bottom: 8px;
+}
+.tagline {
+  color: var(--text-dim);
+  margin: 0 0 24px;
+}
+.gh-signin {
+  display: inline-block;
+  background: #238636;
+  border: 1px solid #2ea043;
+  color: #fff;
+  padding: 10px 20px;
+  border-radius: 8px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.gh-signin:hover {
+  background: #2ea043;
+}
+.login-warn {
+  color: var(--yellow);
+  font-size: 13px;
+  max-width: 320px;
+}
+.login-warn code {
+  background: var(--bg-3);
+  padding: 1px 4px;
+  border-radius: 4px;
+}

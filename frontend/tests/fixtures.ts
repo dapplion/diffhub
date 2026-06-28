@@ -5,7 +5,8 @@ import type { Page, Route } from '@playwright/test'
 
 const HEAD_SHA = 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
 
-export const health = { ok: true, login: 'octocat', default_repo: null }
+export const health = { ok: true, oauth_configured: true }
+export const me = { authenticated: true, login: 'octocat' }
 
 export const prList = [
   {
@@ -174,6 +175,8 @@ export async function installMocks(page: Page): Promise<{ captured: Captured[] }
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) })
 
     if (path.endsWith('/api/health')) return json(health)
+    if (path.endsWith('/api/auth/me')) return json(me)
+    if (path.endsWith('/api/auth/logout')) return json({ ok: true })
     if (path.endsWith('/api/prs')) return json(prList)
     if (path.endsWith('/api/prs/42/diff')) return json(diff)
     if (path.endsWith('/api/prs/42/comments')) return json(comments)
