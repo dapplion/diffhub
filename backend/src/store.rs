@@ -31,6 +31,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS viewed (
+                user_login          TEXT    NOT NULL,
                 pr_number           INTEGER NOT NULL,
                 file_path           TEXT    NOT NULL,
                 content_hash        TEXT    NOT NULL,
@@ -39,19 +40,20 @@ impl Store {
                 first_seen_head_sha TEXT    NOT NULL,
                 last_seen_head_sha  TEXT    NOT NULL,
                 viewed_at           INTEGER NOT NULL,
-                PRIMARY KEY (pr_number, file_path, context_hash)
+                PRIMARY KEY (user_login, pr_number, file_path, context_hash)
              );
              CREATE INDEX IF NOT EXISTS idx_content
-                ON viewed (pr_number, file_path, content_hash);",
+                ON viewed (user_login, pr_number, file_path, content_hash);",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    /// Set (or clear) the viewed flag for one hunk, keyed by its context_hash.
+    /// Set (or clear) the viewed flag for one hunk (per user), keyed by its context_hash.
     pub fn set_viewed(
         &self,
+        user: &str,
         pr: u64,
         file_path: &str,
         keys: &HunkKeys,
@@ -65,15 +67,16 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO viewed
-                (pr_number, file_path, content_hash, context_hash, viewed,
+                (user_login, pr_number, file_path, content_hash, context_hash, viewed,
                  first_seen_head_sha, last_seen_head_sha, viewed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
-             ON CONFLICT(pr_number, file_path, context_hash) DO UPDATE SET
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
+             ON CONFLICT(user_login, pr_number, file_path, context_hash) DO UPDATE SET
                 viewed = excluded.viewed,
                 content_hash = excluded.content_hash,
                 last_seen_head_sha = excluded.last_seen_head_sha,
                 viewed_at = excluded.viewed_at",
             rusqlite::params![
+                user,
                 pr as i64,
                 file_path,
                 keys.content_hash,
@@ -90,14 +93,20 @@ impl Store {
     ///
     /// Priority: exact context match → unambiguous content match → ambiguous content
     /// match (reconfirm) → unviewed. Biases toward re-showing over auto-hiding.
-    pub fn resolve(&self, pr: u64, file_path: &str, keys: &HunkKeys) -> Result<ViewState> {
+    pub fn resolve(
+        &self,
+        user: &str,
+        pr: u64,
+        file_path: &str,
+        keys: &HunkKeys,
+    ) -> Result<ViewState> {
         let conn = self.conn.lock().unwrap();
 
         let context_viewed: bool = conn
             .query_row(
                 "SELECT viewed FROM viewed
-                 WHERE pr_number=?1 AND file_path=?2 AND context_hash=?3",
-                rusqlite::params![pr as i64, file_path, keys.context_hash],
+                 WHERE user_login=?1 AND pr_number=?2 AND file_path=?3 AND context_hash=?4",
+                rusqlite::params![user, pr as i64, file_path, keys.context_hash],
                 |r| r.get::<_, i64>(0),
             )
             .map(|v| v != 0)
@@ -111,8 +120,8 @@ impl Store {
 
         let content_matches: i64 = conn.query_row(
             "SELECT COUNT(*) FROM viewed
-             WHERE pr_number=?1 AND file_path=?2 AND content_hash=?3 AND viewed=1",
-            rusqlite::params![pr as i64, file_path, keys.content_hash],
+             WHERE user_login=?1 AND pr_number=?2 AND file_path=?3 AND content_hash=?4 AND viewed=1",
+            rusqlite::params![user, pr as i64, file_path, keys.content_hash],
             |r| r.get(0),
         )?;
 
@@ -147,7 +156,7 @@ mod tests {
             &parse_patch("@@ -10,3 +10,3 @@\n c1\n-old\n+new\n c2"),
         );
         store
-            .set_viewed(1, "x.rs", &before[0], true, "sha_before")
+            .set_viewed("u", 1, "x.rs", &before[0], true, "sha_before")
             .unwrap();
 
         // PR force-pushed: same change now at a different line range.
@@ -156,7 +165,7 @@ mod tests {
             &parse_patch("@@ -88,3 +90,3 @@\n c1\n-old\n+new\n c2"),
         );
         assert_eq!(
-            store.resolve(1, "x.rs", &after[0]).unwrap(),
+            store.resolve("u", 1, "x.rs", &after[0]).unwrap(),
             ViewState::Viewed
         );
     }
@@ -165,10 +174,12 @@ mod tests {
     fn edited_hunk_resets_to_unviewed() {
         let store = mem_store("edited");
         let before = compute_file_keys("x.rs", &parse_patch("@@ -1,1 +1,1 @@\n-old\n+new"));
-        store.set_viewed(2, "x.rs", &before[0], true, "s1").unwrap();
+        store
+            .set_viewed("u", 2, "x.rs", &before[0], true, "s1")
+            .unwrap();
         let edited = compute_file_keys("x.rs", &parse_patch("@@ -1,1 +1,1 @@\n-old\n+newer"));
         assert_eq!(
-            store.resolve(2, "x.rs", &edited[0]).unwrap(),
+            store.resolve("u", 2, "x.rs", &edited[0]).unwrap(),
             ViewState::Unviewed
         );
     }
@@ -177,11 +188,34 @@ mod tests {
     fn unmark_clears_viewed() {
         let store = mem_store("unmark");
         let k = compute_file_keys("x.rs", &parse_patch("@@ -1,1 +1,1 @@\n-old\n+new"));
-        store.set_viewed(3, "x.rs", &k[0], true, "s1").unwrap();
-        assert_eq!(store.resolve(3, "x.rs", &k[0]).unwrap(), ViewState::Viewed);
-        store.set_viewed(3, "x.rs", &k[0], false, "s1").unwrap();
+        store.set_viewed("u", 3, "x.rs", &k[0], true, "s1").unwrap();
         assert_eq!(
-            store.resolve(3, "x.rs", &k[0]).unwrap(),
+            store.resolve("u", 3, "x.rs", &k[0]).unwrap(),
+            ViewState::Viewed
+        );
+        store
+            .set_viewed("u", 3, "x.rs", &k[0], false, "s1")
+            .unwrap();
+        assert_eq!(
+            store.resolve("u", 3, "x.rs", &k[0]).unwrap(),
+            ViewState::Unviewed
+        );
+    }
+
+    #[test]
+    fn viewed_state_is_per_user() {
+        let store = mem_store("peruser");
+        let k = compute_file_keys("x.rs", &parse_patch("@@ -1,1 +1,1 @@\n-old\n+new"));
+        store
+            .set_viewed("alice", 7, "x.rs", &k[0], true, "s1")
+            .unwrap();
+        // bob must not see alice's viewed-state
+        assert_eq!(
+            store.resolve("alice", 7, "x.rs", &k[0]).unwrap(),
+            ViewState::Viewed
+        );
+        assert_eq!(
+            store.resolve("bob", 7, "x.rs", &k[0]).unwrap(),
             ViewState::Unviewed
         );
     }

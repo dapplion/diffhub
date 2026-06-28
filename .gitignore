@@ -21,3 +21,6 @@ node_modules/
 /frontend/playwright-report
 /frontend/blob-report
 /frontend/.last-run.json
+
+# Local env
+.env

@@ -1,0 +1,10 @@
+**/target
+**/node_modules
+frontend/dist
+**/test-results
+**/playwright-report
+**/blob-report
+.git
+*.db
+*.sqlite
+docs

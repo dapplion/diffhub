@@ -97,6 +97,19 @@ test('submitting a review sends verdict + staged comments upstream', async ({ pa
   expect(body.comments[0]).toMatchObject({ path: 'src/main.rs', body: 'please fix' })
 })
 
+test('shows GitHub sign-in when unauthenticated', async ({ page }) => {
+  // Override the authenticated mock from beforeEach (page.route is last-registered-first).
+  await page.route('**/api/auth/me', (r) =>
+    r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ authenticated: false }) }),
+  )
+  await page.goto('/')
+  const signin = page.locator('.gh-signin')
+  await expect(signin).toBeVisible()
+  await expect(signin).toHaveAttribute('href', '/api/auth/login')
+  // the app proper should not render
+  await expect(page.locator('.topbar')).toHaveCount(0)
+})
+
 test('toggles between unified and split views', async ({ page }) => {
   await openDemoPr(page)
   await page.getByRole('button', { name: 'Split' }).click()

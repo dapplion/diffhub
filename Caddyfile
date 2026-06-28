@@ -1,0 +1,6 @@
+# Caddy terminates TLS (auto Let's Encrypt) and proxies to the diffhub container.
+# {$DOMAIN} is read from the environment (see docker-compose.yml / .env).
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy diffhub:8787
+}

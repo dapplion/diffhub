@@ -2,21 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Resolved repository context.
-#[derive(Debug, Clone, Serialize)]
-pub struct RepoInfo {
-    pub owner: String,
-    pub name: String,
-    pub default_branch: String,
-}
-
-impl RepoInfo {
-    /// `owner/name` slug used for `gh --repo`.
-    pub fn slug(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
-    }
-}
-
 /// One inline comment to attach to a review (front-end -> backend -> GitHub).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DraftComment {
